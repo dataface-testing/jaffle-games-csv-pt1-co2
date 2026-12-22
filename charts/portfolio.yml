@@ -1,0 +1,439 @@
+# yaml-language-server: $schema=https://docs.dbtcharts.com/schema/board.json
+title: Jaffle Games Portfolio Review
+notes: >
+  Leadership board for monthly player activity and net revenue, revenue mix,
+  IAP payer concentration, organic vs paid social retention, and flagship
+  release health. Reads the CSV source tables in data/.
+source: jaffle_games
+
+text: |
+  Monthly activity is distinct players with at least one deduplicated session.
+  Net revenue is after storefront fees and treats refunds and chargebacks as
+  negative. Revenue timestamps are converted from New York wall time to UTC;
+  August 2026 is a partial month.
+
+  Retention counts a return session in days 1–7 or 1–30 after registration;
+  same-day onboarding sessions do not count, and cohorts have a full 30-day
+  observation window. Release health follows the Griddle Royale 4.0.0 engine
+  upgrade and marks the 4.0.1 rollback and 4.0.2 re-land. Session durations
+  above six hours are excluded as idle outliers.
+
+queries:
+  title_monthly:
+    notes: Monthly distinct active players and net revenue by title.
+    formats:
+      mau: integer
+      net_revenue: currency_compact
+    sql: |
+      WITH deduped_sessions AS (
+        SELECT session_id, player_id, title_id, session_start_at
+        FROM (
+          SELECT
+            session_id,
+            player_id,
+            title_id,
+            TRY_CAST(session_start_at AS TIMESTAMP) AS session_start_at,
+            ROW_NUMBER() OVER (
+              PARTITION BY session_id
+              ORDER BY TRY_CAST(session_start_at AS TIMESTAMP)
+            ) AS row_num
+          FROM play_sessions
+        )
+        WHERE row_num = 1
+      ),
+      mau AS (
+        SELECT
+          CAST(DATE_TRUNC('month', session_start_at) AS DATE) AS month,
+          title_id,
+          COUNT(DISTINCT player_id) AS mau
+        FROM deduped_sessions
+        GROUP BY 1, 2
+      ),
+      net_revenue AS (
+        SELECT
+          CAST(
+            DATE_TRUNC(
+              'month',
+              TIMEZONE(
+                'UTC',
+                TIMEZONE('America/New_York', TRY_CAST(transaction_at AS TIMESTAMP))
+              )
+            ) AS DATE
+          ) AS month,
+          title_id,
+          SUM(
+            CASE
+              WHEN LOWER(transaction_type) IN ('refund', 'chargeback') THEN -1.0
+              ELSE 1.0
+            END * (
+              TRY_CAST(gross_amount_usd AS DOUBLE)
+              - COALESCE(TRY_CAST(platform_fee_usd AS DOUBLE), 0.0)
+            )
+          ) AS net_revenue
+        FROM transactions
+        GROUP BY 1, 2
+      ),
+      month_title AS (
+        SELECT month, title_id FROM mau
+        UNION
+        SELECT month, title_id FROM net_revenue
+      )
+      SELECT
+        mt.month,
+        t.title_name,
+        COALESCE(m.mau, 0) AS mau,
+        COALESCE(r.net_revenue, 0.0) AS net_revenue
+      FROM month_title AS mt
+      JOIN titles AS t USING (title_id)
+      LEFT JOIN mau AS m USING (month, title_id)
+      LEFT JOIN net_revenue AS r USING (month, title_id)
+      ORDER BY mt.month, t.title_name
+
+  monthly_stream_revenue:
+    notes: Monthly net revenue by monetization stream, including refunds in their SKU stream.
+    formats:
+      net_revenue: currency_compact
+    sql: |
+      WITH transaction_rows AS (
+        SELECT
+          CAST(
+            DATE_TRUNC(
+              'month',
+              TIMEZONE(
+                'UTC',
+                TIMEZONE('America/New_York', TRY_CAST(t.transaction_at AS TIMESTAMP))
+              )
+            ) AS DATE
+          ) AS month,
+          t.transaction_type,
+          s.sku_category,
+          CASE
+            WHEN LOWER(t.transaction_type) IN ('refund', 'chargeback') THEN -1.0
+            ELSE 1.0
+          END * (
+            TRY_CAST(t.gross_amount_usd AS DOUBLE)
+            - COALESCE(TRY_CAST(t.platform_fee_usd AS DOUBLE), 0.0)
+          ) AS net_amount
+        FROM transactions AS t
+        LEFT JOIN skus AS s USING (sku_id)
+      ),
+      classified AS (
+        SELECT
+          month,
+          CASE
+            WHEN LOWER(transaction_type) = 'premium_purchase' THEN 'Premium'
+            WHEN LOWER(transaction_type) = 'dlc' THEN 'Premium'
+            WHEN LOWER(transaction_type) = 'iap' THEN 'IAP'
+            WHEN LOWER(transaction_type) = 'season_pass' THEN 'Season Pass'
+            WHEN sku_category = 'expansion' THEN 'Premium'
+            WHEN sku_category = 'battle_pass' THEN 'Season Pass'
+            WHEN sku_category IN ('cosmetic', 'currency_pack') THEN 'IAP'
+            ELSE 'Unclassified refund'
+          END AS revenue_stream,
+          net_amount
+        FROM transaction_rows
+      )
+      SELECT
+        month,
+        revenue_stream,
+        SUM(net_amount) AS net_revenue
+      FROM classified
+      GROUP BY 1, 2
+      ORDER BY 1, 2
+
+  iap_payer_concentration:
+    notes: Cumulative share of net IAP revenue represented by the top 1, 5, 10, and 25 payers.
+    formats:
+      revenue_share: percent
+      payer_count: integer
+    sql: |
+      WITH iap_by_player AS (
+        SELECT
+          t.player_id,
+          SUM(
+            CASE
+              WHEN LOWER(t.transaction_type) IN ('refund', 'chargeback') THEN -1.0
+              ELSE 1.0
+            END * (
+              TRY_CAST(t.gross_amount_usd AS DOUBLE)
+              - COALESCE(TRY_CAST(t.platform_fee_usd AS DOUBLE), 0.0)
+            )
+          ) AS net_iap_revenue
+        FROM transactions AS t
+        LEFT JOIN skus AS s USING (sku_id)
+        WHERE LOWER(t.transaction_type) = 'iap'
+           OR (
+             LOWER(t.transaction_type) IN ('refund', 'chargeback')
+             AND s.sku_category IN ('cosmetic', 'currency_pack')
+           )
+        GROUP BY t.player_id
+        HAVING SUM(
+          CASE
+            WHEN LOWER(t.transaction_type) IN ('refund', 'chargeback') THEN -1.0
+            ELSE 1.0
+          END * (
+            TRY_CAST(t.gross_amount_usd AS DOUBLE)
+            - COALESCE(TRY_CAST(t.platform_fee_usd AS DOUBLE), 0.0)
+          )
+        ) > 0
+      ),
+      ranked AS (
+        SELECT
+          player_id,
+          net_iap_revenue,
+          ROW_NUMBER() OVER (ORDER BY net_iap_revenue DESC, player_id) AS payer_rank,
+          SUM(net_iap_revenue) OVER () AS total_iap_revenue
+        FROM iap_by_player
+      ),
+      groups AS (
+        SELECT 1 AS group_order, 'Top 1 payer' AS payer_group, 1 AS max_rank
+        UNION ALL SELECT 2, 'Top 5 payers', 5
+        UNION ALL SELECT 3, 'Top 10 payers', 10
+        UNION ALL SELECT 4, 'Top 25 payers', 25
+      )
+      SELECT
+        g.group_order,
+        g.payer_group,
+        COUNT(*) AS payer_count,
+        SUM(r.net_iap_revenue) / MAX(r.total_iap_revenue) AS revenue_share
+      FROM groups AS g
+      CROSS JOIN ranked AS r
+      WHERE r.payer_rank <= g.max_rank
+      GROUP BY g.group_order, g.payer_group
+      ORDER BY g.group_order
+
+  channel_retention:
+    notes: Cohort retention for organic and paid social registrations with a complete 30-day observation window.
+    formats:
+      d7_return_rate: percent
+      d30_return_rate: percent
+      cohort_size: integer
+    sql: |
+      WITH deduped_sessions AS (
+        SELECT session_id, player_id, TRY_CAST(session_start_at AS TIMESTAMP) AS session_start_at
+        FROM (
+          SELECT
+            session_id,
+            player_id,
+            session_start_at,
+            ROW_NUMBER() OVER (
+              PARTITION BY session_id
+              ORDER BY TRY_CAST(session_start_at AS TIMESTAMP)
+            ) AS row_num
+          FROM play_sessions
+        )
+        WHERE row_num = 1
+      ),
+      last_observed AS (
+        SELECT MAX(CAST(session_start_at AS DATE)) AS last_session_date
+        FROM deduped_sessions
+      ),
+      player_returns AS (
+        SELECT
+          CAST(DATE_TRUNC('month', TRY_CAST(p.registered_at AS TIMESTAMP)) AS DATE) AS cohort_month,
+          CASE
+            WHEN LOWER(REPLACE(TRIM(p.acquisition_channel), ' ', '_')) = 'paid_social'
+              THEN 'Paid social'
+            ELSE 'Organic'
+          END AS acquisition_channel,
+          p.player_id,
+          CASE WHEN EXISTS (
+            SELECT 1
+            FROM deduped_sessions AS s
+            WHERE s.player_id = p.player_id
+              AND CAST(s.session_start_at AS DATE) > CAST(TRY_CAST(p.registered_at AS TIMESTAMP) AS DATE)
+              AND s.session_start_at <= TRY_CAST(p.registered_at AS TIMESTAMP) + INTERVAL '7 days'
+          ) THEN 1.0 ELSE 0.0 END AS returned_by_day_7,
+          CASE WHEN EXISTS (
+            SELECT 1
+            FROM deduped_sessions AS s
+            WHERE s.player_id = p.player_id
+              AND CAST(s.session_start_at AS DATE) > CAST(TRY_CAST(p.registered_at AS TIMESTAMP) AS DATE)
+              AND s.session_start_at <= TRY_CAST(p.registered_at AS TIMESTAMP) + INTERVAL '30 days'
+          ) THEN 1.0 ELSE 0.0 END AS returned_by_day_30
+        FROM players AS p
+        CROSS JOIN last_observed AS o
+        WHERE LOWER(REPLACE(TRIM(p.acquisition_channel), ' ', '_')) IN ('organic', 'paid_social')
+          AND CAST(TRY_CAST(p.registered_at AS TIMESTAMP) + INTERVAL '30 days' AS DATE)
+              <= o.last_session_date
+      )
+      SELECT
+        cohort_month,
+        acquisition_channel,
+        COUNT(*) AS cohort_size,
+        AVG(returned_by_day_7) AS d7_return_rate,
+        AVG(returned_by_day_30) AS d30_return_rate
+      FROM player_returns
+      GROUP BY 1, 2
+      ORDER BY 1, 2
+
+  flagship_release_health:
+    notes: Daily crash rate and median session duration around Griddle Royale 4.0.0, with subsequent rollback and re-land markers.
+    formats:
+      crash_rate: percent
+      median_session_minutes: number_full
+      session_count: integer
+    sql: |
+      WITH deduped_sessions AS (
+        SELECT session_id, title_id, session_start_at, session_end_at, duration_seconds, crashed_flag
+        FROM (
+          SELECT
+            session_id,
+            title_id,
+            session_start_at,
+            session_end_at,
+            duration_seconds,
+            crashed_flag,
+            ROW_NUMBER() OVER (
+              PARTITION BY session_id
+              ORDER BY TRY_CAST(session_start_at AS TIMESTAMP)
+            ) AS row_num
+          FROM play_sessions
+        )
+        WHERE row_num = 1
+      ),
+      engine_upgrade AS (
+        SELECT
+          r.title_id,
+          TRY_CAST(r.released_at AS TIMESTAMP) AS released_at
+        FROM releases AS r
+        WHERE r.title_id = 'T005'
+          AND r.app_version = '4.0.0'
+      ),
+      event_sessions AS (
+        SELECT
+          DATE_DIFF(
+            'day',
+            CAST(r.released_at AS DATE),
+            CAST(TRY_CAST(s.session_start_at AS TIMESTAMP) AS DATE)
+          ) AS days_from_release,
+          CASE
+            WHEN LOWER(CAST(s.crashed_flag AS VARCHAR)) IN ('true', 't', '1')
+              OR s.session_end_at IS NULL THEN 1.0
+            ELSE 0.0
+          END AS crashed,
+          TRY_CAST(s.duration_seconds AS DOUBLE) AS duration_seconds
+        FROM engine_upgrade AS r
+        JOIN deduped_sessions AS s
+          ON s.title_id = r.title_id
+         AND CAST(TRY_CAST(s.session_start_at AS TIMESTAMP) AS DATE)
+             BETWEEN CAST(r.released_at AS DATE) - INTERVAL '14 days'
+                 AND CAST(r.released_at AS DATE) + INTERVAL '14 days'
+      )
+      SELECT
+        days_from_release,
+        COUNT(*) AS session_count,
+        AVG(crashed) AS crash_rate,
+        MEDIAN(CASE WHEN duration_seconds BETWEEN 0 AND 21600 THEN duration_seconds END) / 60.0
+          AS median_session_minutes
+      FROM event_sessions
+      GROUP BY 1
+      ORDER BY 1
+
+charts:
+  monthly_active_players:
+    type: line
+    query: title_monthly
+    title: Monthly Active Players by Title
+    subtitle: Distinct players with at least one session in the month
+    x: month
+    y: mau
+    color: title_name
+    style:
+      key:
+        type: legend
+  title_net_revenue:
+    type: line
+    query: title_monthly
+    title: Monthly Net Revenue by Title
+    subtitle: After storefront fees; refunds and chargebacks are negative
+    x: month
+    y: net_revenue
+    color: title_name
+    style:
+      key:
+        type: legend
+  revenue_stream_mix:
+    type: line
+    query: monthly_stream_revenue
+    title: Studio Net Revenue by Stream
+    subtitle: Refunds are assigned to a stream from their SKU category
+    x: month
+    y: net_revenue
+    color: revenue_stream
+    style:
+      key:
+        type: legend
+  payer_concentration:
+    type: bar
+    query: iap_payer_concentration
+    title: IAP Revenue Captured by Top Payers
+    subtitle: Cumulative share of net IAP revenue after fees and refunds
+    x: payer_group
+    y: revenue_share
+    sort:
+      by: group_order
+  organic_d7_retention:
+    type: line
+    query: channel_retention
+    title: Return Rate Within 7 Days
+    subtitle: By registration cohort; organic vs paid social
+    x: cohort_month
+    y: d7_return_rate
+    color: acquisition_channel
+    style:
+      key:
+        type: legend
+  organic_d30_retention:
+    type: line
+    query: channel_retention
+    title: Return Rate Within 30 Days
+    subtitle: Mature cohorts only; organic vs paid social
+    x: cohort_month
+    y: d30_return_rate
+    color: acquisition_channel
+    style:
+      key:
+        type: legend
+  release_crash_rate:
+    type: line
+    query: flagship_release_health
+    title: Crash Rate Around the Griddle Royale 4.0 Upgrade
+    subtitle: Daily sessions; day 0 is the 4.0.0 release
+    x: days_from_release
+    y: crash_rate
+    annotations:
+      - type: rule
+        x: 4
+        text: 4.0.1 rollback
+      - type: rule
+        x: 8
+        text: 4.0.2 re-land
+  release_engagement:
+    type: line
+    query: flagship_release_health
+    title: Session Duration Around the 4.0 Upgrade
+    subtitle: Median minutes; sessions above six hours excluded
+    x: days_from_release
+    y: median_session_minutes
+    annotations:
+      - type: rule
+        x: 4
+        text: 4.0.1 rollback
+      - type: rule
+        x: 8
+        text: 4.0.2 re-land
+
+rows:
+  - cols:
+      - monthly_active_players
+      - title_net_revenue
+  - cols:
+      - revenue_stream_mix
+      - payer_concentration
+  - cols:
+      - organic_d7_retention
+      - organic_d30_retention
+  - cols:
+      - release_crash_rate
+      - release_engagement
