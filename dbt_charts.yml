@@ -13,3 +13,5 @@ sources:
       title_platforms: data/title_platforms.csv
       titles: data/titles.csv
       transactions: data/transactions.csv
+
+published_to: "https://dbtcharts.com/pt1-02co2/jaffle-games-csv-pt1-co2/"
